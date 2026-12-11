@@ -160,6 +160,27 @@ def aggregate_portfolio_scores(
     
     return temperature_score.aggregate_scores(amended_portfolio)
 
+def grouped_temperature_scores(
+    df: pd.DataFrame,
+    time_frame: ETimeFrames,
+    scope: EScope,
+    aggregation_method: PortfolioAggregationMethod,
+    grouping: List[str],
+) -> pd.DataFrame:
+    """Grouped temperature scores using the selected aggregation method (calculated by wwf-itr).
+
+    Returns one row per group with the grouping columns + 'score'.
+    Raises ValueError if the method's required data is missing.
+    """
+    ts = TemperatureScore(time_frames=[time_frame], scopes=[scope],
+                          aggregation_method=aggregation_method, grouping=grouping)
+    result = ts.aggregate_scores(df.copy())[time_frame.value][scope.name]
+    if result is None:
+        return pd.DataFrame(columns=grouping + ["score"])
+    rows = [{**dict(zip(grouping, key.split("|||"))), "score": agg.score}
+            for key, agg in result.grouped.items()]
+    return pd.DataFrame(rows)
+
 
 def get_aggregated_scores_df(aggregated_scores) -> pd.DataFrame:
     """
@@ -280,37 +301,67 @@ def collect_company_contributions(
     scope: EScope,
 ) -> pd.DataFrame:
     """
-    Collect company-level contributions to portfolio score.
-    
+    Collect company-level contributions to the portfolio score.
+
+    The contributions are taken from wwf-itr's aggregation result and are
+    therefore calculated with the selected aggregation method
+    (WATS, TETS, MOTS, EOTS, ECOTS, AOTS or ROTS).
+
     Args:
-        aggregated_portfolio: Aggregated portfolio scores
-        amended_portfolio: DataFrame with company scores
+        aggregated_portfolio: Result of aggregate_portfolio_scores()
+        amended_portfolio: DataFrame with company scores (used for company info)
         time_frame: Timeframe to analyze
         scope: Scope to analyze
-        
+
     Returns:
-        DataFrame with contributions
+        DataFrame sorted by contribution (descending) with columns including:
+        - temperature_score:    the company's temperature score
+        - contribution:         share of the portfolio score in % (sums to 100)
+        - contribution_degrees: contribution in °C (sums to the portfolio score)
+        - portfolio_percentage: share of invested capital in %
+        plus company information from the portfolio (sector, region, investment_value, ...)
     """
-    # Filter to specific timeframe/scope
+    empty = pd.DataFrame(columns=[
+        "company_name", "company_id", "temperature_score",
+        "contribution", "contribution_degrees", "portfolio_percentage",
+    ])
+
+    # 1. Contributions according to the selected method, calculated by wwf-itr
+    try:
+        score_aggregation = aggregated_portfolio[time_frame.value][scope.name]
+    except (KeyError, TypeError, AttributeError):
+        return empty
+    if score_aggregation is None or not score_aggregation.all.contributions:
+        return empty
+
+    contrib = pd.DataFrame(
+        [c.model_dump() for c in score_aggregation.all.contributions]
+    ).rename(columns={
+        "contribution": "contribution_degrees",      # °C, sums to the portfolio score
+        "contribution_relative": "contribution",     # %, sums to 100
+    })
+
+    # 2. Add company information from the portfolio. If a company appears on
+    #    several rows (e.g. several ISINs), investment_value is summed, matching
+    #    how the library consolidates the rows before aggregation.
     mask = (
-        (amended_portfolio['time_frame'] == time_frame) &
-        (amended_portfolio['scope'] == scope)
+        (amended_portfolio["time_frame"] == time_frame)
+        & (amended_portfolio["scope"] == scope)
     )
-    df = amended_portfolio.loc[mask].copy()
-    
-    # Calculate contributions based on investment value
-    total_investment = df['investment_value'].sum()
-    if total_investment > 0:
-        df['portfolio_percentage'] = (df['investment_value'] / total_investment) * 100
-        df['contribution'] = (
-            df['temperature_score'] * df['investment_value'] / 
-            (df['temperature_score'] * df['investment_value']).sum()
-        ) * 100
+    rows = amended_portfolio.loc[mask]
+    info_cols = [c for c in rows.columns if c not in contrib.columns]
+    if info_cols:
+        agg = {c: ("sum" if c == "investment_value" else "first") for c in info_cols}
+        info = rows.groupby("company_id", as_index=False, sort=False).agg(agg)
+        df = contrib.merge(info, on="company_id", how="left")
     else:
-        df['portfolio_percentage'] = 0
-        df['contribution'] = 0
-    
-    # Sort by contribution descending
-    df = df.sort_values('contribution', ascending=False)
-    
-    return df
+        df = contrib
+
+    # 3. Share of invested capital (independent of aggregation method)
+    total_investment = df["investment_value"].sum() if "investment_value" in df.columns else 0
+    if total_investment > 0:
+        df["portfolio_percentage"] = df["investment_value"] / total_investment * 100
+    else:
+        df["portfolio_percentage"] = 0.0
+
+    return df.sort_values("contribution", ascending=False).reset_index(drop=True)

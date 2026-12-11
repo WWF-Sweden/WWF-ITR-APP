@@ -67,6 +67,7 @@ from utils.scoring import (
     get_aggregated_scores_df,
     calculate_portfolio_coverage,
     collect_company_contributions,
+    grouped_temperature_scores,
 )
 from utils.visualization import (
     plot_heatmap,
@@ -989,8 +990,6 @@ def main():
             "Country":   "country",
             "Sector":    "sector",
             "Industry":  "industry_level_1",
-            "Scope":     "scope",
-            "Timeframe": "time_frame",
         }
         available_params = [
             name for name, col in _HS_PARAMS.items()
@@ -1072,29 +1071,48 @@ def main():
                     if len(y_options) > 1 else None
                 )
 
+            st.subheader("Timeframe & Scope")
+            hs_c1, hs_c2 = st.columns(2)
+            with hs_c1:
+                hs_tf_label = st.selectbox("Timeframe", selected_timeframes, key="hs_tf")
+            with hs_c2:
+                hs_scope_label = st.selectbox("Scope", selected_scopes, key="hs_scope")
+            hs_tf = timeframe_options[hs_tf_label]
+            hs_scope = scope_options[hs_scope_label]
+
             # ---- Build chart --------------------------------------------
             if not _df.empty and x_param:
                 x_col = _HS_PARAMS[x_param]
-                _df["_num"] = _df["temperature_score"] * _df["investment_value"]
+                # _df is a string-converted copy for filtering; take the same rows
+                # from the original so scope/time_frame remain enums for wwf-itr
+                _sel = amended_portfolio.loc[_df.index]
 
-                # Build filter description for headings
                 _active_filters = []
                 if filter1_val is not None:
                     _active_filters.append(f"{filter1_param} = {filter1_val}")
                 if filter2_val is not None:
                     _active_filters.append(f"{filter2_param} = {filter2_val}")
                 _filter_suffix = f" — filtered by {', '.join(_active_filters)}" if _active_filters else ""
-                _subtitle = f"<br><sup>Aggregation: {selected_agg}</sup>"
+                _subtitle = f"<br>{hs_tf_label} · {hs_scope_label} · Aggregation: {selected_agg}"
 
-                if y_param and y_param != "None":
-                    y_col = _HS_PARAMS[y_param]
-                    _sum_num = _df.groupby([y_col, x_col])["_num"].sum()
-                    _sum_wt  = _df.groupby([y_col, x_col])["investment_value"].sum()
-                    _cell_scores = (
-                        _sum_num / _sum_wt.replace(0, float("nan"))
-                    ).rename("score")
-                    pivot = _cell_scores.unstack(level=x_col)
+                has_y = bool(y_param) and y_param != "None"
+                grouping = [_HS_PARAMS[y_param], x_col] if has_y else [x_col]
 
+                try:
+                    cells = grouped_temperature_scores(
+                        _sel, hs_tf, hs_scope, aggregation_method, grouping
+                    )
+                except ValueError as e:
+                    cells = None
+                    st.warning(
+                        f"{selected_agg} cannot be calculated for this selection: {e}\n\n"
+                        "Choose WATS or complete the missing data."
+                    )
+
+                if cells is not None and cells.empty:
+                    st.warning("No data for the selected timeframe and scope.")
+                elif cells is not None and has_y:
+                    pivot = cells.pivot(index=grouping[0], columns=x_col, values="score")
                     fig = plot_heatmap(
                         pivot=pivot,
                         x_label=x_param,
@@ -1102,18 +1120,11 @@ def main():
                         title=f"Temperature Scores by {y_param} / {x_param}{_filter_suffix}{_subtitle}",
                     )
                     st.plotly_chart(fig, use_container_width=True)
-
-                else:
-                    _sum_num = _df.groupby(x_col)["_num"].sum()
-                    _sum_wt  = _df.groupby(x_col)["investment_value"].sum()
+                elif cells is not None:
                     _cell_scores = (
-                        _sum_num / _sum_wt.replace(0, float("nan"))
-                    ).reset_index()
-                    _cell_scores.columns = [x_param, "Temperature Score (°C)"]
-                    _cell_scores = _cell_scores.sort_values(
-                        "Temperature Score (°C)", ascending=False
+                        cells.rename(columns={x_col: x_param, "score": "Temperature Score (°C)"})
+                        .sort_values("Temperature Score (°C)", ascending=False)
                     )
-
                     fig = px.bar(
                         _cell_scores,
                         x=x_param,
@@ -1125,16 +1136,9 @@ def main():
                         text=_cell_scores["Temperature Score (°C)"].round(2),
                     )
                     fig.update_traces(textposition="outside")
-                    fig.update_layout(
-                        yaxis=dict(range=[0, 4.0]),
-                        xaxis_title=x_param,
-                    )
-                    fig.add_hline(
-                        y=2.0, line_dash="dash", line_color="orange", annotation_text="2.0°C"
-                    )
-                    fig.add_hline(
-                        y=1.5, line_dash="dash", line_color="green", annotation_text="1.5°C"
-                    )
+                    fig.update_layout(yaxis=dict(range=[0, 4.0]), xaxis_title=x_param)
+                    fig.add_hline(y=2.0, line_dash="dash", line_color="orange", annotation_text="2.0°C")
+                    fig.add_hline(y=1.5, line_dash="dash", line_color="green", annotation_text="1.5°C")
                     st.plotly_chart(fig, use_container_width=True)
 
             elif _df.empty:
@@ -1172,6 +1176,13 @@ def main():
             time_frame=company_time_frame,
             scope=company_scope_val,
         )
+        st.caption(
+            f"Contributions calculated with **{selected_agg}** "
+            f"({company_tf} · {company_scope}). "
+            "**Contribution (%)** is the company's share of the portfolio score; "
+            "**Contribution (°C)** is the same in degrees and sums to the portfolio temperature. "
+            "**Portfolio weight (%)** is the share of invested capital."
+        )
 
         # Top contributors chart
         st.subheader("Top Contributing Companies")
@@ -1183,29 +1194,43 @@ def main():
         # Detailed table
         st.subheader("Company Details")
 
-        # Sector filter
-        if 'sector' in contributions.columns:
-            sectors = ["All"] + sorted(contributions['sector'].unique().tolist())
+        display_df = contributions
+        if "sector" in contributions.columns and not contributions.empty:
+            sector_values = contributions["sector"].fillna("").astype(str).str.strip()
+            sectors = ["All"] + sorted({s for s in sector_values if s})
+            if sector_values.eq("").any():
+                sectors.append("(no sector)")
             selected_sector = st.selectbox("Filter by Sector", sectors, key="sector_filter")
 
-            if selected_sector != "All":
-                display_df = contributions[contributions['sector'] == selected_sector]
-            else:
-                display_df = contributions
-        else:
-            display_df = contributions
+            if selected_sector == "(no sector)":
+                display_df = contributions[sector_values.eq("")]
+            elif selected_sector != "All":
+                display_df = contributions[sector_values.eq(selected_sector)]
 
-        # Display columns
-        display_cols = ['company_name', 'company_id', 'sector', 'temperature_score',
-                    'contribution', 'portfolio_percentage']
-        available_cols = [c for c in display_cols if c in display_df.columns]
+            if selected_sector != "All" and not display_df.empty:
+                st.caption(
+                    f"Selected companies account for "
+                    f"**{display_df['contribution'].sum():.1f}%** of the portfolio score "
+                    f"({display_df['contribution_degrees'].sum():.2f}°C) and "
+                    f"**{display_df['portfolio_percentage'].sum():.1f}%** of invested capital."
+                )
+
+        column_labels = {
+            "company_name": "Company",
+            "company_id": "Company ID",
+            "sector": "Sector",
+            "temperature_score": "Temperature (°C)",
+            "contribution": "Contribution (%)",
+            "contribution_degrees": "Contribution (°C)",
+            "portfolio_percentage": "Portfolio weight (%)",
+        }
+        available_cols = [c for c in column_labels if c in display_df.columns]
 
         st.dataframe(
-            display_df[available_cols].round(2),
+            display_df[available_cols].rename(columns=column_labels).round(2),
             width="stretch",
-            height=400
+            height=400,
         )
-
     # Tab 4: What-If Scenarios
     with tab4:
         if is_provider_scores_mode:

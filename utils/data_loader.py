@@ -10,6 +10,7 @@ import urllib.request
 import urllib.parse
 import json
 import hashlib
+import time
 from zipfile import BadZipFile
 from pathlib import Path
 import pandas as pd
@@ -452,3 +453,72 @@ def prepare_provider_scores_df(df: pd.DataFrame) -> pd.DataFrame:
         df["temperature_results"] = 0
 
     return df
+
+# ---------------------------------------------------------------------------
+# Sample pre-scored data — downloaded from ITR-tool (no bundled copy)
+# ---------------------------------------------------------------------------
+
+PRESCORED_SAMPLE_NAME = "example_data_provider_TS.xlsx"
+_PRESCORED_RETRY_SECONDS = 300  # wait before retrying after a failed download
+
+
+def _check_prescored_sample(df: pd.DataFrame) -> None:
+    """Raise ValueError/KeyError if the file cannot be used in pre-scored mode."""
+    is_valid, missing = validate_provider_scores_data(df)
+    if not is_valid:
+        raise ValueError(f"Sample file is missing required columns: {', '.join(missing)}")
+    if df.empty:
+        raise ValueError("Sample file contains no rows")
+    prepare_provider_scores_df(df)  # raises KeyError for invalid scope/time_frame
+
+
+@st.cache_data(show_spinner="Loading sample pre-scored data...", ttl=3600)
+def _fetch_prescored_sample(data_dir: str = "data") -> str:
+    """Fetch the pre-scored example from ITR-tool.
+
+    Uses the same commit resolution as download_sample_data(). ITR_EXAMPLES_REF
+    can pin a release/commit instead of following main. Only successful
+    downloads are cached by st.cache_data.
+    """
+    ref = os.environ.get("ITR_EXAMPLES_REF", "main")
+    request = urllib.request.Request(
+        f"https://api.github.com/repos/WWF-Sweden/ITR-tool/commits/{urllib.parse.quote(ref, safe='')}",
+        headers={"User-Agent": "WWF-ITR-App"})
+    with urllib.request.urlopen(request, timeout=5) as response:
+        revision = json.load(response)["sha"]
+    with urllib.request.urlopen(
+        f"https://raw.githubusercontent.com/WWF-Sweden/ITR-tool/{revision}/examples/data/{PRESCORED_SAMPLE_NAME}",
+        timeout=10,
+    ) as response:
+        payload = response.read()
+    # Validate before exposing the file to the app.
+    _check_prescored_sample(pd.read_excel(io.BytesIO(payload)))
+    digest = hashlib.sha256(payload).hexdigest()[:20]
+    cache = Path(data_dir) / "example_cache" / digest
+    cache.mkdir(parents=True, exist_ok=True)
+    path = cache / PRESCORED_SAMPLE_NAME
+    path.write_bytes(payload)
+    return str(path)
+
+
+def download_sample_prescored_data(data_dir: str = "data") -> str:
+    """Return the path to the sample pre-scored file.
+
+    Raises RuntimeError with a user-friendly message if the file cannot be
+    downloaded. Failures are remembered in the session for a few minutes so
+    that every rerun does not wait on network timeouts.
+    """
+    failed_at = st.session_state.get("_prescored_sample_failed_at")
+    if failed_at and time.time() - failed_at < _PRESCORED_RETRY_SECONDS:
+        raise RuntimeError(st.session_state["_prescored_sample_error"])
+    try:
+        return _fetch_prescored_sample(data_dir)
+    except (OSError, ValueError, KeyError, BadZipFile) as exc:
+        message = (
+            "The sample file could not be downloaded from GitHub "
+            f"({type(exc).__name__}). Check your internet connection, "
+            "or upload your own file instead."
+        )
+        st.session_state["_prescored_sample_failed_at"] = time.time()
+        st.session_state["_prescored_sample_error"] = message
+        raise RuntimeError(message) from exc
