@@ -24,6 +24,8 @@ DEMO_UPLOAD_WARNING = (
     "For sensitive or confidential data, use a local installation."
 )
 
+PRESCORED_SOURCE = "Pre-scored portfolio"
+
 # Configure logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -54,6 +56,8 @@ from utils.data_loader import (
     load_uploaded_provider_scores_file,
     validate_provider_scores_data,
     prepare_provider_scores_df,
+    download_sample_prescored_data,
+    PRESCORED_SAMPLE_NAME,
 )
 from db.database import init_db
 from utils.cta import (CTAError, resolve_cta, refresh_cta, cta_fingerprint, store_cta_upload)
@@ -163,7 +167,7 @@ def main():
         source_options = [
             "Sample Data",
             "Upload Custom Data",
-            "Pre-scored Data (4b format)",
+            PRESCORED_SOURCE,
         ]
         if is_local:
             source_options.append("Load from Database")
@@ -189,6 +193,7 @@ def main():
         uploaded_portfolio = None
         uploaded_scores = None
         selected_dataset = None
+        use_prescored_sample = False
 
         if data_source == "Sample Data":
             st.info("📁 Example data with 360 fictional companies will be used for demonstration. Real identifiers are used only to test coverage.")
@@ -218,25 +223,52 @@ def main():
             else:
                 st.warning("⚠️ Please upload both files to continue")
 
-        elif data_source == "Pre-scored Data (4b format)":
-            if not is_local:
-                st.warning(DEMO_UPLOAD_WARNING)
-            st.info(
-                "Upload an Excel file containing pre-computed temperature scores from a "
-                "data provider (the format used in notebook 4b).  "
-                "Required columns: `company_id`, `company_name`, `investment_value`, "
-                "`scope`, `time_frame`, `temperature_score`."
+        elif data_source == PRESCORED_SOURCE:
+            st.caption("Already have temperature scores per company? Aggregate and analyse them here.")
+            prescored_choice = st.radio(
+                "Pre-scored file",
+                options=["Sample file", "Upload my own file"],
+                key="prescored_choice",
+                horizontal=True,
             )
-            uploaded_scores = st.file_uploader(
-                "Pre-scored portfolio (Excel)",
-                type=["xlsx", "xls"],
-                key="scores_file",
-                help="Excel file with one row per company/scope/timeframe combination",
-            )
-            if uploaded_scores is not None:
-                _ready_to_load = True
+            use_prescored_sample = prescored_choice == "Sample file"
+
+            if use_prescored_sample:
+                st.info(
+                    "📁 Example file with fictional companies across sectors and regions, "
+                    "with scores for all scopes and time frames."
+                )
+                try:
+                    with open(download_sample_prescored_data(), "rb") as f:
+                        st.download_button(
+                            "⬇️ Download sample file (use as template)",
+                            data=f.read(),
+                            file_name=PRESCORED_SAMPLE_NAME,
+                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            use_container_width=True,
+                        )
+                    _ready_to_load = True
+                except RuntimeError as exc:
+                    st.error(f"❌ Sample file unavailable: {exc}")
             else:
-                st.warning("⚠️ Please upload the pre-scored Excel file to continue")
+                if not is_local:
+                    st.warning(DEMO_UPLOAD_WARNING)
+                st.info(
+                    "Upload an Excel file with one row per company/scope/time frame. "
+                    "Required columns: `company_id`, `company_name`, `investment_value`, "
+                    "`scope`, `time_frame`, `temperature_score`. "
+                    "Emissions and financial columns enable the other aggregation methods."
+                )
+                uploaded_scores = st.file_uploader(
+                    "Pre-scored portfolio (Excel)",
+                    type=["xlsx", "xls"],
+                    key="scores_file",
+                    help="Excel file with one row per company/scope/timeframe combination",
+                )
+                if uploaded_scores is not None:
+                    _ready_to_load = True
+                else:
+                    st.warning("⚠️ Please upload the pre-scored Excel file to continue")
 
         elif is_local and data_source == "Load from Database":
             init_db()
@@ -310,8 +342,11 @@ def main():
                             st.error(f"❌ Missing required columns: {', '.join(missing)}")
                             st.stop()
 
-                    elif data_source == "Pre-scored Data (4b format)":
-                        df_raw = load_uploaded_provider_scores_file(uploaded_scores)
+                    elif data_source == PRESCORED_SOURCE:
+                        if use_prescored_sample:
+                            df_raw = pd.read_excel(download_sample_prescored_data())
+                        else:
+                            df_raw = load_uploaded_provider_scores_file(uploaded_scores)
                         is_valid, missing = validate_provider_scores_data(df_raw)
                         if not is_valid:
                             st.error(
@@ -343,7 +378,9 @@ def main():
                     st.session_state.fundamental_df = fundamental_df.copy()
                     st.session_state.target_df = target_df.copy()
                     st.session_state._data_source = data_source
-                    st.session_state._loaded_source = data_source
+                    st.session_state._loaded_source = (
+                        f"{data_source} (sample)" if use_prescored_sample else data_source
+                    )
                     st.session_state.data_loaded = True
                     # Clear stale scoring results
                     st.session_state.pop("scoring_results", None)
